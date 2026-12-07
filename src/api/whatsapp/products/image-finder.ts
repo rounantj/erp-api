@@ -150,7 +150,7 @@ async function pickBestImage(
   images: { buffer: Buffer; mimeType: string; imageUrl: string; pageUrl: string }[],
 ): Promise<{ index: number; confidence: number; reason: string }> {
   const completion = await openai().chat.completions.create({
-    model: whatsappConfig.openaiModel,
+    model: whatsappConfig.openaiLightModel,
     response_format: { type: 'json_object' },
     messages: [
       {

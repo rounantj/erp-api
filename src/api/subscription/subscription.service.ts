@@ -5,6 +5,11 @@ import { CompanySubscription, SubscriptionStatus } from "@/domain/entities/compa
 import { Plan } from "@/domain/entities/plan.entity";
 import { PaymentHistory } from "@/domain/entities/payment-history.entity";
 import { IsNull } from "typeorm";
+import { FeatureService, FREE_PLAN } from "./feature.service";
+import { AiQuotaService, CONVERSATION_PACK } from "./ai-quota.service";
+
+/** Conta nova testa o Profissional; ao fim do teste vai para o Grátis. */
+export const TRIAL_PLAN = "profissional";
 
 export interface CreateSubscriptionDto {
   companyId: number;
@@ -19,11 +24,37 @@ export interface ChangeSubscriptionPlanDto {
   newPlanId: number;
 }
 
+export const BILLING_PERIODS: Record<string, { months: number; discount: number; label: string }> = {
+  monthly: { months: 1, discount: 0, label: "Mensal" },
+  quarterly: { months: 3, discount: 0.1, label: "Trimestral" },
+  yearly: { months: 12, discount: 0.2, label: "Anual" },
+};
+
+const round2 = (n: number) => Math.round(n * 100) / 100;
+
+/** Valor cobrado por um plano num período, sempre calculado no servidor. */
+export function chargeFor(plan: Plan, billingPeriod: string): { amount: number; months: number; period: string } {
+  const period = BILLING_PERIODS[billingPeriod] ? billingPeriod : "monthly";
+  const { months, discount } = BILLING_PERIODS[period];
+  return { amount: round2(Number(plan.price) * months * (1 - discount)), months, period };
+}
+
+/** Só planos à venda: ativos, pagos, públicos e com preço fixo. */
+export function assertPurchasable(plan: Plan) {
+  const price = Number(plan.price);
+  if (!plan.isActive || plan.deletedAt) throw new BadRequestException("Este plano não está disponível");
+  if (plan.isInternal || plan.neverExpires) throw new BadRequestException("Este plano não pode ser contratado por aqui");
+  if (plan.billingCycle === "custom") throw new BadRequestException("Plano sob negociação. Entre em contato: " + (plan.contactPhone || ""));
+  if (!Number.isFinite(price) || price <= 0) throw new BadRequestException("Plano gratuito não precisa de pagamento");
+}
+
 @Injectable()
 export class SubscriptionService {
   constructor(
     private readonly uow: UnitOfWorkService,
-    private readonly asaasService: AsaasService
+    private readonly asaasService: AsaasService,
+    private readonly features: FeatureService,
+    private readonly aiQuota: AiQuotaService
   ) {}
 
   // ========== PLANS ==========
@@ -202,23 +233,25 @@ export class SubscriptionService {
       throw new BadRequestException("Empresa já possui uma subscription");
     }
 
-    // Buscar plano grátis
-    const freePlan = await this.getPlanByName("free_trial");
-
-    // Calcular data de término do trial
-    const trialEndsAt = new Date();
-    trialEndsAt.setDate(trialEndsAt.getDate() + freePlan.trialDays);
-
-    // Criar subscription local
     const subscription = new CompanySubscription();
     subscription.companyId = companyId;
-    subscription.planId = freePlan.id;
+    subscription.createdAt = new Date();
+    await this.applyTrial(subscription);
+    return this.uow.companySubscriptionRepository.save(subscription);
+  }
+
+  /** Teste do plano Profissional; a duração vem do trial_days do plano Grátis (configurável na tela de Empresas). */
+  async applyTrial(subscription: CompanySubscription) {
+    const [free, trialPlan] = await Promise.all([this.getPlanByName(FREE_PLAN), this.getPlanByName(TRIAL_PLAN)]);
+    const trialEndsAt = new Date();
+    trialEndsAt.setDate(trialEndsAt.getDate() + (free.trialDays || 15));
+    subscription.planId = trialPlan.id;
     subscription.status = "trial";
     subscription.trialEndsAt = trialEndsAt;
-    subscription.createdAt = new Date();
+    subscription.currentPeriodStart = null;
+    subscription.currentPeriodEnd = null;
     subscription.updatedAt = new Date();
-
-    return this.uow.companySubscriptionRepository.save(subscription);
+    return subscription;
   }
 
   async createPaidSubscription(data: CreateSubscriptionDto): Promise<CompanySubscription> {
@@ -417,8 +450,7 @@ export class SubscriptionService {
   async requestPlanUpgrade(
     companyId: number,
     newPlanId: number,
-    billingPeriod: string = "monthly",
-    totalAmount?: number
+    billingPeriod: string = "monthly"
   ): Promise<{
     paymentUrl: string;
     invoiceUrl: string;
@@ -431,14 +463,7 @@ export class SubscriptionService {
     }
 
     const newPlan = await this.getPlanById(newPlanId);
-
-    if (newPlan.name === "empresarial") {
-      throw new BadRequestException("Plano empresarial requer negociação. Entre em contato: " + newPlan.contactPhone);
-    }
-
-    if (newPlan.price === 0) {
-      throw new BadRequestException("Use a rota de trial para plano gratuito");
-    }
+    assertPurchasable(newPlan);
 
     // Buscar ou criar cliente no Asaas (verifica se existe no ambiente atual)
     const asaasCustomerId = await this.getOrCreateAsaasCustomer(companyId, subscription.asaasCustomerId);
@@ -447,13 +472,10 @@ export class SubscriptionService {
       subscription = await this.uow.companySubscriptionRepository.save(subscription);
     }
 
-    // Calcular valor baseado no período
-    const months = billingPeriod === "yearly" ? 12 : billingPeriod === "quarterly" ? 3 : 1;
-    const amount = totalAmount || (Number(newPlan.price) * months);
-    
-    // Descrição com período
-    const periodLabel = billingPeriod === "yearly" ? "Anual" : billingPeriod === "quarterly" ? "Trimestral" : "Mensal";
-    const description = `Upgrade para Plano ${newPlan.displayName} (${periodLabel})`;
+    const charge = chargeFor(newPlan, billingPeriod);
+    billingPeriod = charge.period;
+    const amount = charge.amount;
+    const description = `Plano ${newPlan.displayName} (${BILLING_PERIODS[billingPeriod].label})`;
 
     // Criar cobrança no Asaas - NÃO alterar o plano ainda
     // A mudança será feita via webhook quando o pagamento for confirmado
@@ -461,7 +483,7 @@ export class SubscriptionService {
       customer: subscription.asaasCustomerId,
       billingType: "UNDEFINED",
       value: amount,
-      dueDate: this.asaasService.getNextDueDate(),
+      dueDate: this.dueInDays(3),
       description,
       // externalReference contém o planId pendente para processar no webhook
       externalReference: `upgrade_company_${companyId}_plan_${newPlanId}_period_${billingPeriod}`,
@@ -511,10 +533,71 @@ export class SubscriptionService {
       }
     }
 
+    if (subscription.renewalPaymentId) {
+      await this.asaasService.cancelPayment(subscription.renewalPaymentId).catch((): null => null);
+      subscription.renewalPaymentId = null;
+      subscription.renewalPeriodEnd = null;
+    }
+
+    // Cancelar só para a renovação: o período já pago continua valendo e depois a empresa vai para o Grátis.
     subscription.status = "cancelled";
     subscription.updatedAt = new Date();
 
     return this.uow.companySubscriptionRepository.save(subscription);
+  }
+
+  // ========== PACOTE DE CONVERSAS COM IA ==========
+
+  async requestConversationPack(companyId: number): Promise<{ paymentUrl?: string; invoiceUrl?: string }> {
+    const effective = await this.features.effectivePlan(companyId);
+    if (!effective?.plan.features?.whatsapp_atendimento) {
+      throw new BadRequestException("O pacote de conversas é para planos com WhatsApp");
+    }
+    if (Number(effective.plan.aiConversationsMonth) < 0) {
+      throw new BadRequestException("Seu plano já tem conversas ilimitadas");
+    }
+    let subscription = await this.getSubscriptionByCompanyId(companyId);
+    const asaasCustomerId = await this.getOrCreateAsaasCustomer(companyId, subscription.asaasCustomerId);
+    if (asaasCustomerId !== subscription.asaasCustomerId) {
+      subscription.asaasCustomerId = asaasCustomerId;
+      subscription = await this.uow.companySubscriptionRepository.save(subscription);
+    }
+    const description = `Pacote de ${CONVERSATION_PACK.size} conversas com IA`;
+    const payment = await this.asaasService.createPayment({
+      customer: asaasCustomerId,
+      billingType: "UNDEFINED",
+      value: CONVERSATION_PACK.price,
+      dueDate: this.dueInDays(3),
+      description,
+      externalReference: `pack_company_${companyId}_conversas_${CONVERSATION_PACK.size}`,
+    });
+    const history = new PaymentHistory();
+    history.companySubscriptionId = subscription.id;
+    history.asaasPaymentId = payment.id;
+    history.amount = CONVERSATION_PACK.price;
+    history.status = "pending";
+    history.billingType = "UNDEFINED";
+    history.invoiceUrl = payment.invoiceUrl;
+    history.dueDate = new Date(payment.dueDate);
+    history.description = description;
+    history.createdAt = new Date();
+    await this.uow.paymentHistoryRepository.save(history);
+    return { paymentUrl: payment.invoiceUrl, invoiceUrl: payment.invoiceUrl };
+  }
+
+  async creditConversationPack(companyId: number, conversations: number, paymentId: string, paid: number) {
+    const expected = Math.round((CONVERSATION_PACK.price * conversations) / CONVERSATION_PACK.size * 100) / 100;
+    if (paid + 0.01 < expected) {
+      console.warn(`[SubscriptionService] Pacote ${paymentId}: pago R$ ${paid}, esperado R$ ${expected}; não creditado`);
+      return;
+    }
+    await this.aiQuota.credit(companyId, conversations);
+    console.log(`[SubscriptionService] +${conversations} conversas de IA para a empresa ${companyId} (pagamento ${paymentId})`);
+  }
+
+  dueInDays(days: number): string {
+    const due = new Date(Date.now() + days * 86_400_000);
+    return due.toISOString().slice(0, 10);
   }
 
   async updateSubscriptionStatus(subscriptionId: number, status: SubscriptionStatus): Promise<CompanySubscription> {
@@ -690,25 +773,35 @@ export class SubscriptionService {
     return this.uow.paymentHistoryRepository.save(payment);
   }
 
+  async isPaymentApplied(asaasPaymentId: string): Promise<boolean> {
+    const payment = await this.uow.paymentHistoryRepository.findOne({ where: { asaasPaymentId } });
+    return !!payment && ["confirmed", "received"].includes(payment.status);
+  }
+
   // ========== TRIAL CHECK ==========
 
-  async checkAndUpdateTrialStatus(): Promise<void> {
-    const now = new Date();
-
-    // Buscar todas as subscriptions em trial que expiraram
-    const expiredTrials = await this.uow.companySubscriptionRepository
-      .createQueryBuilder("subscription")
-      .where("subscription.status = :status", { status: "trial" })
-      .andWhere("subscription.trial_ends_at < :now", { now })
-      .andWhere("subscription.deleted_at IS NULL")
-      .getMany();
-
-    for (const subscription of expiredTrials) {
-      subscription.status = "readonly";
-      subscription.updatedAt = new Date();
-      await this.uow.companySubscriptionRepository.save(subscription);
-      console.log(`[SubscriptionService] Trial expirado para company_id=${subscription.companyId}`);
+  /** Volta a empresa para o Grátis (fim do teste, cancelamento ou mensalidade não paga). */
+  async downgradeToFree(subscriptionId: number, reason: string): Promise<void> {
+    const free = await this.getPlanByName(FREE_PLAN);
+    const subscription = await this.uow.companySubscriptionRepository.findOne({ where: { id: subscriptionId } });
+    if (!subscription) return;
+    if (subscription.renewalPaymentId) {
+      await this.asaasService.cancelPayment(subscription.renewalPaymentId).catch((): null => null);
     }
+    await this.uow.companySubscriptionRepository.update(
+      { id: subscriptionId },
+      {
+        planId: free.id,
+        status: "active",
+        billingPeriod: "monthly",
+        currentPeriodStart: null,
+        currentPeriodEnd: null,
+        renewalPaymentId: null,
+        renewalPeriodEnd: null,
+        updatedAt: new Date(),
+      }
+    );
+    console.log(`[SubscriptionService] Empresa ${subscription.companyId} voltou para o Grátis: ${reason}`);
   }
 
   // ========== SUBSCRIPTION BY ASAAS ID ==========
@@ -736,13 +829,16 @@ export class SubscriptionService {
     );
   }
 
-  async updateSubscriptionPeriod(subscriptionId: number, periodStart: Date, periodEnd: Date): Promise<void> {
+  async updateSubscriptionPeriod(subscriptionId: number, periodStart: Date, periodEnd: Date, billingPeriod?: string): Promise<void> {
     await this.uow.companySubscriptionRepository.update(
       { id: subscriptionId },
-      { 
-        currentPeriodStart: periodStart, 
+      {
+        currentPeriodStart: periodStart,
         currentPeriodEnd: periodEnd,
-        updatedAt: new Date() 
+        renewalPaymentId: null,
+        renewalPeriodEnd: null,
+        ...(billingPeriod ? { billingPeriod } : {}),
+        updatedAt: new Date(),
       }
     );
   }

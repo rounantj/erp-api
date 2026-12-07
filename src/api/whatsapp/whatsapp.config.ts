@@ -9,6 +9,8 @@ export const whatsappConfig = {
   jobConcurrency: Number(process.env.WHATSAPP_JOB_CONCURRENCY || 3),
   openaiApiKey: process.env.OPENAI_API_KEY || "",
   openaiModel: process.env.OPENAI_MODEL || "gpt-5.4-mini",
+  // Tarefas curtas e sem ferramentas (frase de pedido pronto, itens do pedido, escolha de foto).
+  openaiLightModel: process.env.OPENAI_LIGHT_MODEL || "gpt-5.4-nano",
   // gpt-5.4-mini no /v1/chat/completions só aceita ferramentas com reasoning_effort "none".
   openaiReasoningEffort: process.env.OPENAI_REASONING_EFFORT || "none",
   openaiTranscribeModel: process.env.OPENAI_TRANSCRIBE_MODEL || "gpt-4o-mini-transcribe",

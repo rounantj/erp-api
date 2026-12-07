@@ -32,7 +32,7 @@ export class NotificationsService {
     const order = rows[0];
     try {
       const completion = await openai().chat.completions.create({
-        model: whatsappConfig.openaiModel,
+        model: whatsappConfig.openaiLightModel,
         messages: [
           {
             role: "system",

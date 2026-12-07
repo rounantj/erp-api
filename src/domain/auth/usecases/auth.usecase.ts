@@ -260,26 +260,21 @@ export class UserAuthUsecase {
       companySetup.updatedAt = new Date();
       await this.uow.companySetupRepository.save(companySetup);
 
-      // 5. Buscar plano trial
-      const trialPlan = await this.uow.planRepository.findOne({
-        where: { name: "free_trial" },
-      });
+      // 5. Teste do Profissional; a duração vem do plano Grátis, para onde a conta vai depois
+      const freePlan = await this.uow.planRepository.findOne({ where: { name: "free_trial" } });
+      const trialPlan = await this.uow.planRepository.findOne({ where: { name: "profissional" } });
 
-      if (trialPlan) {
+      if (freePlan && trialPlan) {
         // 6. Criar subscription trial
         const subscription = new CompanySubscription();
         subscription.companyId = savedCompany.id;
         subscription.planId = trialPlan.id;
         subscription.status = "trial";
         
-        // Calcular data de expiração do trial
-        const trialDays = trialPlan.trialDays || 15;
+        const trialDays = freePlan.trialDays || 15;
         const trialEndsAt = new Date();
         trialEndsAt.setDate(trialEndsAt.getDate() + trialDays);
         subscription.trialEndsAt = trialEndsAt;
-        
-        subscription.currentPeriodStart = new Date();
-        subscription.currentPeriodEnd = trialEndsAt;
         subscription.createdAt = new Date();
         subscription.updatedAt = new Date();
         

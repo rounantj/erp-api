@@ -10,23 +10,53 @@ import {
   UseGuards,
   HttpCode,
   HttpStatus,
+  Request,
+  ForbiddenException,
+  NotFoundException,
+  BadRequestException,
 } from "@nestjs/common";
-import { SubscriptionService, CreateSubscriptionDto } from "./subscription.service";
+import { SubscriptionService, CreateSubscriptionDto, chargeFor } from "./subscription.service";
 import { JwtAuthGuard } from "@/domain/auth/jwt-auth.guard";
+import { SuperAdminGuard, isSuperAdmin } from "@/domain/auth/guard/super-admin.guard";
+import { FeatureService } from "./feature.service";
+import { AiQuotaService, CONVERSATION_PACK } from "./ai-quota.service";
+
+const actorOf = (req: any) => {
+  const sub = req.user?.sub || req.user || {};
+  return { companyId: Number(sub.companyId), superAdmin: isSuperAdmin(sub.email) };
+};
 
 @Controller("subscriptions")
 @UseGuards(JwtAuthGuard)
 export class SubscriptionController {
-  constructor(private readonly subscriptionService: SubscriptionService) {}
+  constructor(
+    private readonly subscriptionService: SubscriptionService,
+    private readonly features: FeatureService,
+    private readonly aiQuota: AiQuotaService
+  ) {}
+
+  private assertCompany(req: any, companyId: number) {
+    const actor = actorOf(req);
+    if (!actor.superAdmin && actor.companyId !== Number(companyId)) {
+      throw new ForbiddenException("Você só pode acessar a assinatura da sua empresa");
+    }
+  }
+
+  private async ownSubscription(req: any, subscriptionId: number) {
+    const subscription = await this.subscriptionService.getSubscriptionById(subscriptionId);
+    if (!subscription) throw new NotFoundException("Assinatura não encontrada");
+    this.assertCompany(req, subscription.companyId);
+    return subscription;
+  }
 
   // ========== PLANS ==========
 
   @Get("plans")
-  async getAllPlans() {
+  async getAllPlans(@Request() req: any) {
     const plans = await this.subscriptionService.getAllPlans();
     return {
       success: true,
-      data: plans,
+      data: actorOf(req).superAdmin ? plans : plans.filter((p) => !p.isInternal),
     };
   }
 
@@ -40,6 +70,7 @@ export class SubscriptionController {
   }
 
   @Put("plans/:id/trial-days")
+  @UseGuards(SuperAdminGuard)
   async updatePlanTrialDays(
     @Param("id", ParseIntPipe) id: number,
     @Body("trialDays", ParseIntPipe) trialDays: number
@@ -55,7 +86,8 @@ export class SubscriptionController {
   // ========== SUBSCRIPTIONS ==========
 
   @Get("company/:companyId")
-  async getSubscriptionByCompany(@Param("companyId", ParseIntPipe) companyId: number) {
+  async getSubscriptionByCompany(@Request() req: any, @Param("companyId", ParseIntPipe) companyId: number) {
+    this.assertCompany(req, companyId);
     const subscription = await this.subscriptionService.getSubscriptionByCompanyId(companyId);
     return {
       success: true,
@@ -64,6 +96,7 @@ export class SubscriptionController {
   }
 
   @Post("trial")
+  @UseGuards(SuperAdminGuard)
   @HttpCode(HttpStatus.CREATED)
   async createTrialSubscription(@Body("companyId", ParseIntPipe) companyId: number) {
     const subscription = await this.subscriptionService.createTrialSubscription(companyId);
@@ -74,7 +107,9 @@ export class SubscriptionController {
     };
   }
 
+  /** Ativa a assinatura antes do pagamento: uso exclusivo do admin (tela de Empresas). */
   @Post("create")
+  @UseGuards(SuperAdminGuard)
   @HttpCode(HttpStatus.CREATED)
   async createPaidSubscription(@Body() data: CreateSubscriptionDto & { paymentMethod?: string }) {
     const result = await this.subscriptionService.createPaidSubscriptionWithPayment(data);
@@ -85,10 +120,8 @@ export class SubscriptionController {
     };
   }
 
-  /**
-   * Altera plano diretamente - APENAS ADMIN (tela de Empresas)
-   */
   @Put(":id/change-plan-admin")
+  @UseGuards(SuperAdminGuard)
   async changePlanAdmin(
     @Param("id", ParseIntPipe) id: number,
     @Body("newPlanId", ParseIntPipe) newPlanId: number
@@ -102,30 +135,20 @@ export class SubscriptionController {
   }
 
   /**
-   * Solicita upgrade de plano - gera link de pagamento
-   * O plano só será alterado via webhook quando o pagamento for confirmado
-   * @param id - subscriptionId (ID da subscription)
+   * Gera o link de pagamento do plano escolhido. O valor é calculado aqui;
+   * o plano só muda quando o Asaas confirmar o pagamento (webhook).
    */
   @Put(":id/change-plan")
   async requestPlanUpgrade(
+    @Request() req: any,
     @Param("id", ParseIntPipe) subscriptionId: number,
-    @Body() body: { newPlanId: number; billingPeriod?: string; totalAmount?: number }
+    @Body() body: { newPlanId: number; billingPeriod?: string }
   ) {
-    // Buscar subscription pelo ID
-    const subscriptionRepo = await this.subscriptionService.getSubscriptionById(subscriptionId);
-    
-    if (!subscriptionRepo) {
-      return {
-        success: false,
-        message: "Subscription não encontrada",
-      };
-    }
-
+    const subscription = await this.ownSubscription(req, subscriptionId);
     const result = await this.subscriptionService.requestPlanUpgrade(
-      subscriptionRepo.companyId,
-      body.newPlanId,
-      body.billingPeriod || "monthly",
-      body.totalAmount
+      subscription.companyId,
+      Number(body.newPlanId),
+      body.billingPeriod || "monthly"
     );
 
     return {
@@ -136,7 +159,8 @@ export class SubscriptionController {
   }
 
   @Delete(":id")
-  async cancelSubscription(@Param("id", ParseIntPipe) id: number) {
+  async cancelSubscription(@Request() req: any, @Param("id", ParseIntPipe) id: number) {
+    await this.ownSubscription(req, id);
     const subscription = await this.subscriptionService.cancelSubscription(id);
     return {
       success: true,
@@ -147,20 +171,27 @@ export class SubscriptionController {
 
   // ========== PAYMENTS ==========
 
+  /** Admin cobra qualquer valor; a empresa só gera a cobrança da própria mensalidade. */
   @Post("payments/single")
   @HttpCode(HttpStatus.CREATED)
   async createSinglePayment(
+    @Request() req: any,
     @Body("companyId", ParseIntPipe) companyId: number,
     @Body("amount") amount: number,
     @Body("description") description: string,
     @Body("paymentMethod") paymentMethod?: string
   ) {
-    const result = await this.subscriptionService.createSinglePaymentWithDetails(
-      companyId,
-      amount,
-      description,
-      paymentMethod
-    );
+    this.assertCompany(req, companyId);
+    let value = Number(amount);
+    let text = description;
+    if (!actorOf(req).superAdmin) {
+      const subscription = await this.subscriptionService.getSubscriptionByCompanyId(companyId);
+      if (!subscription?.plan) throw new NotFoundException("Assinatura não encontrada");
+      value = chargeFor(subscription.plan, subscription.billingPeriod).amount;
+      text = `Mensalidade - Plano ${subscription.plan.displayName}`;
+      if (!(value > 0)) throw new BadRequestException("Seu plano não tem mensalidade");
+    }
+    const result = await this.subscriptionService.createSinglePaymentWithDetails(companyId, value, text, paymentMethod);
     return {
       success: true,
       data: result,
@@ -169,7 +200,8 @@ export class SubscriptionController {
   }
 
   @Get("payments/:companyId")
-  async getPaymentHistory(@Param("companyId", ParseIntPipe) companyId: number) {
+  async getPaymentHistory(@Request() req: any, @Param("companyId", ParseIntPipe) companyId: number) {
+    this.assertCompany(req, companyId);
     const payments = await this.subscriptionService.getPaymentHistory(companyId);
     return {
       success: true,
@@ -179,10 +211,8 @@ export class SubscriptionController {
 
   // ========== ADMIN: AJUSTAR PERÍODO ==========
 
-  /**
-   * Ajusta o período da subscription manualmente (ADMIN)
-   */
   @Put(":id/adjust-period")
+  @UseGuards(SuperAdminGuard)
   async adjustSubscriptionPeriod(
     @Param("id", ParseIntPipe) subscriptionId: number,
     @Body() body: { months: number }
@@ -205,7 +235,8 @@ export class SubscriptionController {
   // ========== FEATURES ==========
 
   @Get("features/:companyId")
-  async getCompanyFeatures(@Param("companyId", ParseIntPipe) companyId: number) {
+  async getCompanyFeatures(@Request() req: any, @Param("companyId", ParseIntPipe) companyId: number) {
+    this.assertCompany(req, companyId);
     const subscription = await this.subscriptionService.getSubscriptionByCompanyId(companyId);
 
     if (!subscription) {
@@ -220,27 +251,9 @@ export class SubscriptionController {
       };
     }
 
-    const plan = await this.subscriptionService.getPlanById(subscription.planId);
-
-    // Verificar status efetivo
-    let effectiveStatus = subscription.status;
-    
-    // Se o plano nunca expira (vitalício), sempre está ativo
-    if (plan.neverExpires) {
-      effectiveStatus = "active";
-    }
-    // Se trial expirou, marcar como expired
-    else if (subscription.status === "trial" && subscription.trialEndsAt) {
-      const now = new Date();
-      if (now > subscription.trialEndsAt) {
-        effectiveStatus = "expired";
-      }
-    }
-
-    // Determinar se pode acessar o sistema
-    // Planos que nunca expiram sempre têm acesso
-    const blockedStatuses = ["past_due", "cancelled", "readonly", "expired"];
-    const canAccess = plan.neverExpires || !blockedStatuses.includes(effectiveStatus);
+    // O Grátis é permanente: a conta nunca fica travada, só perde os recursos pagos.
+    const { plan, status, downgraded } = await this.features.resolve(subscription);
+    const aiUsage = plan.features?.whatsapp_atendimento ? await this.aiQuota.usage(companyId) : null;
 
     return {
       success: true,
@@ -253,15 +266,39 @@ export class SubscriptionController {
           maxUsers: plan.maxUsers,
           price: plan.price,
           features: plan.features,
+          aiConversationsMonth: plan.aiConversationsMonth,
+          neverExpires: plan.neverExpires,
         },
         features: plan.features || {},
-        status: effectiveStatus,
+        status,
+        downgraded,
+        billingPeriod: subscription.billingPeriod,
         trialEndsAt: subscription.trialEndsAt,
         currentPeriodStart: subscription.currentPeriodStart,
         currentPeriodEnd: subscription.currentPeriodEnd,
-        canAccess: canAccess,
+        aiUsage,
+        canAccess: true,
       },
     };
   }
-}
 
+  // ========== CONVERSAS COM IA ==========
+
+  @Get("ai-usage/:companyId")
+  async getAiUsage(@Request() req: any, @Param("companyId", ParseIntPipe) companyId: number) {
+    this.assertCompany(req, companyId);
+    return { success: true, data: { ...(await this.aiQuota.usage(companyId)), pack: CONVERSATION_PACK } };
+  }
+
+  @Post("conversation-pack")
+  @HttpCode(HttpStatus.CREATED)
+  async buyConversationPack(@Request() req: any) {
+    const { companyId } = actorOf(req);
+    const result = await this.subscriptionService.requestConversationPack(companyId);
+    return {
+      success: true,
+      data: result,
+      message: "Link de pagamento gerado. As conversas extras entram assim que o pagamento for confirmado.",
+    };
+  }
+}

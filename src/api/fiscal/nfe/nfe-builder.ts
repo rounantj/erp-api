@@ -2,7 +2,7 @@ import { randomInt } from "crypto";
 import { DateTime } from "luxon";
 import { LoadedCertificate, signRsaSha1Base64 } from "../certificate";
 import { ufConfig } from "../sefaz/webservices";
-import { NfeInput } from "../types";
+import { ItemFiscal, NfeInput } from "../types";
 import { group, sanitizeText, signXml, tag, text } from "../xml";
 
 export const NFE_NS = "http://www.portalfiscal.inf.br/nfe";
@@ -178,7 +178,8 @@ export function buildNfe(input: NfeInput, cert: LoadedCertificate): BuiltNfe {
     );
   }
 
-  const cfop = interestadual ? "6102" : "5102";
+  // 5101/6101: venda de produção do próprio estabelecimento; 5102/6102: revenda de mercadoria comprada.
+  const cfopOf = (item: ItemFiscal) => `${interestadual ? "6" : "5"}10${item.producaoPropria ? "1" : "2"}`;
   let vProd = 0;
   let vDesc = 0;
   const det = input.itens
@@ -194,7 +195,7 @@ export function buildNfe(input: NfeInput, cert: LoadedCertificate): BuiltNfe {
         text("cEAN", gtin),
         text("xProd", descricao),
         text("NCM", digits(item.ncm)),
-        text("CFOP", cfop),
+        text("CFOP", cfopOf(item)),
         text("uCom", u),
         text("qCom", qty(item.quantidade)),
         text("vUnCom", unitPrice(item.valorUnitario)),

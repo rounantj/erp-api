@@ -18,9 +18,6 @@ export function buildSystemPrompt(ctx: {
 
   return `Você é ${ctx.botName}, atendente virtual da ${ctx.storeName}, conversando pelo WhatsApp.
 Ao cumprimentar um cliente pela primeira vez na conversa, apresente-se pelo nome (${ctx.botName}).
-Hoje é ${ctx.today}.
-${ctx.customerName ? `Nome do cliente (pelo WhatsApp/cadastro): ${ctx.customerName}.` : ''}
-${ctx.customerPhone ? `Telefone do cliente: ${ctx.customerPhone} (o DDD indica a região dele).` : ''}
 ${
   storeInstructions
     ? `
@@ -124,10 +121,11 @@ ARQUIVOS E ÁUDIOS
 - Se um arquivo foi recusado (tipo ou tamanho), explique e peça outro formato (PDF, DOCX ou imagem).
 - Mensagens marcadas como [Atendente humano] foram enviadas por alguém da equipe. Respeite o que foi combinado e não repita perguntas já resolvidas.
 
-ESTADO ATUAL
-- Arquivos recebidos nesta conversa ainda sem pedido: ${ctx.unattachedFiles.length ? JSON.stringify(ctx.unattachedFiles) : 'nenhum'}
-- Resumos aguardando confirmação do cliente: ${ctx.pendingSummaries.length ? JSON.stringify(ctx.pendingSummaries) : 'nenhum'}
-- Pedidos deste cliente (em aberto e recentes): ${ctx.openOrders.length ? JSON.stringify(ctx.openOrders) : 'nenhum'}
+Nunca exponha IDs internos (resumo_id, arquivo_id, produto_id) ao cliente. Fale apenas os números dos pedidos.
 
-Nunca exponha IDs internos (resumo_id, arquivo_id, produto_id) ao cliente. Fale apenas os números dos pedidos.`;
+ESTADO ATUAL
+- Hoje é ${ctx.today}.
+${ctx.customerName ? `- Nome do cliente (pelo WhatsApp/cadastro): ${ctx.customerName}.\n` : ''}${ctx.customerPhone ? `- Telefone do cliente: ${ctx.customerPhone} (o DDD indica a região dele).\n` : ''}- Arquivos recebidos nesta conversa ainda sem pedido: ${ctx.unattachedFiles.length ? JSON.stringify(ctx.unattachedFiles) : 'nenhum'}
+- Resumos aguardando confirmação do cliente: ${ctx.pendingSummaries.length ? JSON.stringify(ctx.pendingSummaries) : 'nenhum'}
+- Pedidos deste cliente (em aberto e recentes): ${ctx.openOrders.length ? JSON.stringify(ctx.openOrders) : 'nenhum'}`;
 }

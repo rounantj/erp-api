@@ -3,11 +3,24 @@ import {
   Post,
   Get,
   Body,
+  Headers,
   HttpCode,
   HttpStatus,
+  UnauthorizedException,
 } from "@nestjs/common";
-import { SubscriptionService } from "./subscription.service";
+import { timingSafeEqual } from "crypto";
+import { SubscriptionService, assertPurchasable, chargeFor } from "./subscription.service";
+import { AsaasService } from "./asaas.service";
 import { SubscriptionStatus } from "@/domain/entities/company-subscription.entity";
+
+const WEBHOOK_TOKEN = process.env.ASAAS_WEBHOOK_TOKEN || "";
+
+const sameToken = (received: string | undefined) => {
+  if (!received) return false;
+  const a = Buffer.from(received);
+  const b = Buffer.from(WEBHOOK_TOKEN);
+  return a.length === b.length && timingSafeEqual(a, b);
+};
 
 interface AsaasPayment {
   object?: string;
@@ -88,7 +101,10 @@ interface AsaasWebhookPayload {
 
 @Controller("asaas-webhooks")
 export class WebhookController {
-  constructor(private readonly subscriptionService: SubscriptionService) {}
+  constructor(
+    private readonly subscriptionService: SubscriptionService,
+    private readonly asaasService: AsaasService
+  ) {}
 
   // GET para health check (útil para verificar se a rota está acessível)
   @Get()
@@ -98,14 +114,25 @@ export class WebhookController {
 
   @Post()
   @HttpCode(HttpStatus.OK)
-  async handleWebhook(@Body() payload: AsaasWebhookPayload) {
-    console.log("===========================================");
-    console.log("[Webhook] 🔔 WEBHOOK RECEBIDO!");
-    console.log("[Webhook] Evento:", payload.event);
-    console.log("[Webhook] Payload:", JSON.stringify(payload, null, 2));
-    console.log("===========================================");
+  async handleWebhook(@Body() payload: AsaasWebhookPayload, @Headers("asaas-access-token") token?: string) {
+    if (WEBHOOK_TOKEN && !sameToken(token)) {
+      console.warn(`[Webhook] Token inválido; evento ${payload?.event} ignorado`);
+      throw new UnauthorizedException();
+    }
+    if (!WEBHOOK_TOKEN) console.warn("[Webhook] ASAAS_WEBHOOK_TOKEN não configurado: confiando só na consulta ao Asaas");
+    console.log(`[Webhook] Evento ${payload.event} payment=${payload.payment?.id || "-"} subscription=${payload.subscription?.id || "-"}`);
 
     try {
+      // O pagamento é sempre relido na API do Asaas: o corpo do webhook não é usado para liberar plano.
+      if (payload.payment?.id) {
+        const fresh = await this.asaasService.getPayment(payload.payment.id).catch((): null => null);
+        if (!fresh) {
+          console.warn(`[Webhook] Pagamento ${payload.payment.id} não encontrado no Asaas; evento ignorado`);
+          return { received: true, event: payload.event, ignored: true };
+        }
+        payload.payment = fresh as unknown as AsaasPayment;
+      }
+
       switch (payload.event) {
         // ========== PAYMENT EVENTS ==========
         case "PAYMENT_CONFIRMED":
@@ -208,42 +235,76 @@ export class WebhookController {
     }
 
     const { payment } = payload;
+    if (!["CONFIRMED", "RECEIVED", "RECEIVED_IN_CASH"].includes(payment.status)) {
+      console.warn(`[Webhook] Pagamento ${payment.id} está ${payment.status} no Asaas; nada liberado`);
+      return;
+    }
     const subscription = await this.findSubscription(payment);
 
     if (!subscription) {
       return;
     }
 
-    // Verificar se é um pagamento de UPGRADE de plano
-    // Formato: upgrade_company_X_plan_Y_period_Z
-    if (payment.externalReference?.startsWith("upgrade_")) {
-      const upgradeMatch = payment.externalReference.match(/upgrade_company_(\d+)_plan_(\d+)_period_(\w+)/);
-      if (upgradeMatch) {
-        const newPlanId = parseInt(upgradeMatch[2], 10);
-        const period = upgradeMatch[3];
-        
-        console.log(`[Webhook] 🚀 UPGRADE de plano detectado! PlanId: ${newPlanId}, Período: ${period}`);
-        
-        // Alterar o plano da subscription (agora que o pagamento foi confirmado)
+    // CONFIRMED e RECEIVED chegam para o mesmo pagamento de cartão: aplica uma vez só.
+    if (await this.subscriptionService.isPaymentApplied(payment.id)) {
+      console.log(`[Webhook] Pagamento ${payment.id} já aplicado; ignorando repetição`);
+      return;
+    }
+
+    const refCompany = payment.externalReference?.match(/company_(\d+)/)?.[1];
+    if (refCompany && Number(refCompany) !== subscription.companyId) {
+      console.warn(`[Webhook] Pagamento ${payment.id} de outra empresa (${refCompany} ≠ ${subscription.companyId}); ignorado`);
+      return;
+    }
+
+    // Pacote extra de conversas: formato pack_company_X_conversas_N
+    const pack = payment.externalReference?.match(/^pack_company_(\d+)_conversas_(\d+)$/);
+    if (pack) {
+      await this.subscriptionService.creditConversationPack(subscription.companyId, Number(pack[2]), payment.id, Number(payment.value));
+      await this.savePaymentConfirmed(payment, subscription.id);
+      return;
+    }
+
+    let planChanged = false;
+    let periodFromRef: string | null = null;
+    // Upgrade de plano: formato upgrade_company_X_plan_Y_period_Z
+    const upgradeMatch = payment.externalReference?.match(/^upgrade_company_(\d+)_plan_(\d+)_period_(\w+)$/);
+    if (upgradeMatch) {
+      const newPlanId = parseInt(upgradeMatch[2], 10);
+      periodFromRef = upgradeMatch[3];
+      try {
+        const plan = await this.subscriptionService.getPlanById(newPlanId);
+        assertPurchasable(plan);
+        const expected = chargeFor(plan, periodFromRef).amount;
+        if (Number(payment.value) + 0.01 < expected) {
+          console.warn(`[Webhook] Pagamento ${payment.id} de R$ ${payment.value} não cobre o plano ${plan.name} (R$ ${expected}); plano mantido`);
+          await this.savePaymentConfirmed(payment, subscription.id);
+          return;
+        }
+        planChanged = subscription.planId !== newPlanId;
         await this.subscriptionService.changePlanAdmin(subscription.id, newPlanId);
-        
-        console.log(`[Webhook] ✅ Plano alterado para ${newPlanId} após confirmação de pagamento`);
+        console.log(`[Webhook] Plano da empresa ${subscription.companyId} alterado para ${plan.name} (${periodFromRef})`);
+      } catch (err: any) {
+        console.warn(`[Webhook] Upgrade recusado no pagamento ${payment.id}: ${err?.message}`);
+        await this.savePaymentConfirmed(payment, subscription.id);
+        return;
       }
     }
 
     // Atualizar status da subscription para ativo
     await this.subscriptionService.updateSubscriptionStatus(subscription.id, "active");
 
-    // Calcular período baseado no tipo de cobrança ou valor pago
-    const periodEnd = new Date();
+    // Pagou adiantado: o novo período começa no fim do atual, sem perder dias.
+    const currentEnd = subscription.currentPeriodEnd ? new Date(subscription.currentPeriodEnd) : null;
+    const periodStart = !planChanged && currentEnd && currentEnd > new Date() ? currentEnd : new Date();
+    const periodEnd = new Date(periodStart);
     let periodMonths = 1;
 
-    // 1. Verificar se tem período no externalReference
-    if (payment.externalReference?.includes("_period_yearly")) {
+    if (periodFromRef === "yearly") {
       periodMonths = 12;
-    } else if (payment.externalReference?.includes("_period_quarterly")) {
+    } else if (periodFromRef === "quarterly") {
       periodMonths = 3;
-    } else {
+    } else if (!periodFromRef) {
       // 2. Se não tiver, calcular baseado no valor pago vs preço do plano
       const plan = await this.subscriptionService.getPlanById(subscription.planId);
       if (plan && plan.price > 0 && payment.value > 0) {
@@ -274,12 +335,15 @@ export class WebhookController {
     }
 
     console.log(`[Webhook] Período atualizado: ${periodMonths} meses, vencimento: ${periodEnd.toISOString()}`);
-    await this.subscriptionService.updateSubscriptionPeriod(subscription.id, new Date(), periodEnd);
+    await this.subscriptionService.updateSubscriptionPeriod(subscription.id, periodStart, periodEnd, periodFromRef || undefined);
+    await this.savePaymentConfirmed(payment, subscription.id);
+    console.log(`[Webhook] ✅ Pagamento confirmado: ${payment.id} - Company: ${subscription.companyId} - Status atualizado para ACTIVE`);
+  }
 
-    // Salvar pagamento no histórico
+  private async savePaymentConfirmed(payment: AsaasPayment, subscriptionId: number) {
     await this.subscriptionService.savePaymentFromWebhook(
       payment.id,
-      subscription.id,
+      subscriptionId,
       {
         amount: payment.value,
         status: "confirmed",
@@ -295,8 +359,6 @@ export class WebhookController {
         description: payment.description,
       }
     );
-
-    console.log(`[Webhook] ✅ Pagamento confirmado: ${payment.id} - Company: ${subscription.companyId} - Status atualizado para ACTIVE`);
   }
 
   private async handlePaymentOverdue(payload: AsaasWebhookPayload) {
@@ -309,8 +371,13 @@ export class WebhookController {
       return;
     }
 
-    // Atualizar status para past_due (atrasado)
-    await this.subscriptionService.updateSubscriptionStatus(subscription.id, "past_due");
+    // Upgrade ou pacote não pagos só expiram; atraso é só da mensalidade do plano atual,
+    // e quem ainda está dentro do período pago não perde acesso.
+    const optional = /^(upgrade|pack)_/.test(payment.externalReference || "");
+    const paidUntil = subscription.currentPeriodEnd ? new Date(subscription.currentPeriodEnd) : null;
+    if (!optional && !(paidUntil && paidUntil > new Date()) && !subscription.plan?.neverExpires) {
+      await this.subscriptionService.updateSubscriptionStatus(subscription.id, "past_due");
+    }
 
     // Atualizar status do pagamento
     await this.subscriptionService.savePaymentFromWebhook(
@@ -356,13 +423,15 @@ export class WebhookController {
 
     if (!subscription) return;
 
-    // Salvar/atualizar informações do pagamento
+    // Confirmado/recebido só é gravado por handlePaymentConfirmed, que é quem libera o plano.
+    const status = this.mapPaymentStatus(payment.status);
+    const applied = await this.subscriptionService.isPaymentApplied(payment.id);
     await this.subscriptionService.savePaymentFromWebhook(
       payment.id,
       subscription.id,
       {
         amount: payment.value,
-        status: this.mapPaymentStatus(payment.status),
+        ...(applied || ["confirmed", "received"].includes(status) ? {} : { status }),
         billingType: payment.billingType,
         paymentMethod: this.mapBillingType(payment.billingType),
         invoiceUrl: payment.invoiceUrl || payment.bankSlipUrl || undefined,
@@ -399,15 +468,15 @@ export class WebhookController {
       return;
     }
 
-    // Mapear status do Asaas para o nosso sistema
-    let status: SubscriptionStatus = "active";
-    if (asaasSubscription.status === "INACTIVE" || asaasSubscription.status === "EXPIRED") {
-      status = "cancelled";
+    // Só o pagamento confirmado ativa; aqui tratamos apenas o encerramento da assinatura no Asaas.
+    const fresh = await this.asaasService.getSubscription(asaasSubscription.id).catch((): null => null);
+    if (!fresh) return;
+    if (fresh.status === "INACTIVE" || fresh.status === "EXPIRED") {
+      const status: SubscriptionStatus = "cancelled";
+      await this.subscriptionService.updateSubscriptionStatus(subscription.id, status);
     }
 
-    await this.subscriptionService.updateSubscriptionStatus(subscription.id, status);
-
-    console.log(`[Webhook] 📋 Subscription atualizada: ${asaasSubscription.id} - Status: ${status}`);
+    console.log(`[Webhook] 📋 Subscription ${asaasSubscription.id} no Asaas: ${fresh.status}`);
   }
 
   private async handleSubscriptionCancelled(payload: AsaasWebhookPayload) {
@@ -415,19 +484,15 @@ export class WebhookController {
 
     const { subscription: asaasSubscription } = payload;
 
-    let subscription = await this.subscriptionService.getSubscriptionByAsaasId(asaasSubscription.id);
+    // Só encerra se for a assinatura vigente da empresa (uma assinatura antiga apagada no Asaas não derruba o plano atual).
+    const subscription = await this.subscriptionService.getSubscriptionByAsaasId(asaasSubscription.id);
+    if (!subscription || subscription.plan?.neverExpires) return;
 
-    // Tentar pelo externalReference se não encontrar
-    if (!subscription && asaasSubscription.externalReference) {
-      const match = asaasSubscription.externalReference.match(/company_(\d+)/);
-      if (match) {
-        const companyId = parseInt(match[1], 10);
-        subscription = await this.subscriptionService.getSubscriptionByCompanyId(companyId);
-      }
+    const paidUntil = subscription.currentPeriodEnd ? new Date(subscription.currentPeriodEnd) : null;
+    if (paidUntil && paidUntil > new Date()) {
+      console.log(`[Webhook] Assinatura ${asaasSubscription.id} encerrada no Asaas; acesso segue até ${paidUntil.toISOString()}`);
+      return;
     }
-
-    if (!subscription) return;
-
     await this.subscriptionService.updateSubscriptionStatus(subscription.id, "cancelled");
 
     console.log(`[Webhook] 🚫 Subscription cancelada: ${asaasSubscription.id}`);

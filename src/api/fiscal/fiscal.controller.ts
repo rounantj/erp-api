@@ -20,6 +20,7 @@ import { Response } from "express";
 import { JwtAuthGuard } from "@/domain/auth/jwt-auth.guard";
 import { EmitOptions, FiscalEmissionService } from "./fiscal-emission.service";
 import { FiscalSettingsService } from "./fiscal-settings.service";
+import { FeatureService } from "../subscription/feature.service";
 
 const SUPER_ADMIN_EMAIL = "rounantj@hotmail.com";
 
@@ -38,7 +39,11 @@ function fiscalUser(req: any, opts: { admin?: boolean } = {}) {
 @Controller("fiscal")
 @UseGuards(JwtAuthGuard)
 export class FiscalController {
-  constructor(private readonly settings: FiscalSettingsService, private readonly emission: FiscalEmissionService) {}
+  constructor(
+    private readonly settings: FiscalSettingsService,
+    private readonly emission: FiscalEmissionService,
+    private readonly features: FeatureService
+  ) {}
 
   // ---------- Configuração ----------
 
@@ -76,9 +81,15 @@ export class FiscalController {
 
   // ---------- Emissão ----------
 
+  private async assertPlanEmits(companyId: number) {
+    const check = await this.features.checkFeature(companyId, "nota_fiscal");
+    if (!check.allowed) throw new ForbiddenException({ message: check.reason, planRequired: check.planRequired, feature: "nota_fiscal" });
+  }
+
   @Post("vendas/:vendaId/emitir")
-  emit(@Req() req: any, @Param("vendaId", ParseIntPipe) vendaId: number, @Body() body: EmitOptions) {
+  async emit(@Req() req: any, @Param("vendaId", ParseIntPipe) vendaId: number, @Body() body: EmitOptions) {
     const user = fiscalUser(req);
+    await this.assertPlanEmits(user.companyId);
     return this.emission.emitForSale(user.companyId, user.id, vendaId, body || {});
   }
 
@@ -122,8 +133,10 @@ export class FiscalController {
   }
 
   @Post("documentos/:id/reenviar")
-  retry(@Req() req: any, @Param("id") id: string) {
-    return this.emission.retry(fiscalUser(req).companyId, id);
+  async retry(@Req() req: any, @Param("id") id: string) {
+    const { companyId } = fiscalUser(req);
+    await this.assertPlanEmits(companyId);
+    return this.emission.retry(companyId, id);
   }
 
   @Post("documentos/:id/cancelar")

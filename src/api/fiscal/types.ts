@@ -51,6 +51,7 @@ export interface ItemFiscal {
   valorUnitario: number;
   valorBruto: number;
   desconto: number;
+  producaoPropria?: boolean;
 }
 
 // Códigos tPag da NF-e.

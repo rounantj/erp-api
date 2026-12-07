@@ -41,6 +41,15 @@ export class CompanySubscription {
   @Column({ name: "current_period_end", type: "timestamp", nullable: true })
   currentPeriodEnd: Date;
 
+  @Column({ name: "billing_period", default: "monthly" })
+  billingPeriod: string;
+
+  @Column({ name: "renewal_payment_id", type: "varchar", nullable: true })
+  renewalPaymentId: string | null;
+
+  @Column({ name: "renewal_period_end", type: "timestamp", nullable: true })
+  renewalPeriodEnd: Date | null;
+
   @CreateDateColumn({ name: "created_at" })
   createdAt: Date;
 

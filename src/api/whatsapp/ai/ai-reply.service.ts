@@ -1,6 +1,7 @@
 import { Injectable, Logger } from "@nestjs/common";
 import { DateTime } from "luxon";
 import type { ChatCompletionMessageParam } from "openai/resources/chat/completions";
+import { AiQuotaService } from "../../subscription/ai-quota.service";
 import { BusinessHoursService } from "../hours/business-hours.service";
 import { IngestService } from "../ingest.service";
 import { MessagingService } from "../messaging.service";
@@ -14,7 +15,7 @@ import { buildSystemPrompt } from "./prompt";
 import { collapseRepeatedReply } from "./reply-text";
 import { toolDefinitions, ToolExecutor } from "./tools";
 
-const HISTORY_LIMIT = 40;
+const HISTORY_LIMIT = 20;
 const MAX_TOOL_ROUNDS = 6;
 const MEDIA_WAIT_LIMIT_MS = 90_000;
 const FALLBACK_REPLY = "Desculpe, tive um probleminha aqui. Pode repetir, por favor? 🙏";
@@ -58,7 +59,8 @@ export class AiReplyService {
     private readonly orders: WhatsappOrdersService,
     private readonly hours: BusinessHoursService,
     private readonly catalog: CatalogService,
-    private readonly images: ProductImagesService
+    private readonly images: ProductImagesService,
+    private readonly quota: AiQuotaService
   ) {}
 
   async reply(conversationId: string): Promise<void> {
@@ -101,6 +103,8 @@ export class AiReplyService {
       await this.ingest.scheduleAiReply(conversationId, 3000);
       return;
     }
+
+    if (!(await this.chargeConversation(conv))) return;
 
     const latestCustomer = [...history].reverse().find((m) => m.sender === "customer");
     const { rows: unattached } = await this.db.query(
@@ -162,6 +166,7 @@ export class AiReplyService {
         messages,
         tools,
         tool_choice: "auto",
+        prompt_cache_key: `whatsapp-c${conv.company_id}`,
         reasoning_effort: whatsappConfig.openaiReasoningEffort,
         max_completion_tokens: 2500,
       } as any);
@@ -195,6 +200,30 @@ export class AiReplyService {
     if (await this.messaging.isHumanTakeoverActive(conversationId)) return;
     const target = await this.messaging.loadTarget(conversationId);
     await this.messaging.sendText(target, reply);
+  }
+
+  /**
+   * Cada contato de um cliente em 24 horas conta uma conversa da cota do plano.
+   * Sem cota, a IA não responde e a conversa fica para a equipe (pausada como em "assumir conversa").
+   */
+  private async chargeConversation(conv: any): Promise<boolean> {
+    const windowStart = conv.ai_window_started_at ? new Date(conv.ai_window_started_at).getTime() : 0;
+    if (Date.now() - windowStart < 24 * 60 * 60 * 1000) return true;
+
+    const { allowed, firstBlock } = await this.quota.tryStartConversation(conv.company_id);
+    if (allowed) {
+      await this.db.query(`UPDATE whatsapp_conversations SET ai_window_started_at = NOW() WHERE id = $1`, [conv.id]);
+      return true;
+    }
+    await this.db.query(
+      `UPDATE whatsapp_conversations c
+          SET human_takeover_until = NOW() + make_interval(mins => s.human_takeover_minutes), updated_at = NOW()
+         FROM whatsapp_settings s
+        WHERE c.id = $1 AND s.company_id = c.company_id`,
+      [conv.id]
+    );
+    if (firstBlock) this.logger.warn(`empresa ${conv.company_id}: cota de conversas com IA do mês esgotada; conversas vão para a equipe`);
+    return false;
   }
 
   private async finalOrderMessage(companyId: number, created: { number: number; alreadyExisted: boolean }[], remainingSummaries: number) {

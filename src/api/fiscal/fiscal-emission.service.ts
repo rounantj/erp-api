@@ -120,7 +120,7 @@ export class FiscalEmissionService {
     const raw: any[] = typeof venda.produtos === "string" ? JSON.parse(venda.produtos || "[]") : venda.produtos || [];
     const ids = raw.map((p) => Number(p.id)).filter(Boolean);
     const { rows: produtos } = ids.length
-      ? await this.db.query(`SELECT id, descricao, categoria, ncm, ean, unidade FROM produto WHERE "companyId" = $1 AND id = ANY($2::int[])`, [
+      ? await this.db.query(`SELECT id, descricao, categoria, ncm, ean, unidade, producao_propria FROM produto WHERE "companyId" = $1 AND id = ANY($2::int[])`, [
           companyId,
           ids,
         ])
@@ -145,6 +145,7 @@ export class FiscalEmissionService {
             valorUnitario,
             valorBruto: round2(quantidade * valorUnitario),
             desconto: 0,
+            producaoPropria: !!cadastro.producao_propria,
           },
         };
       })

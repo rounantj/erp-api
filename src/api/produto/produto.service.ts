@@ -105,6 +105,14 @@ export class ProdutoService {
   async upsert(produto: Produto & { stockQuantity?: number }) {
     produto.updatedAt = new Date();
     if (!produto.companyId) produto.companyId = 1;
+    if ("producaoPropria" in produto || "linhaPropria" in produto) {
+      produto.producaoPropria = !!produto.producaoPropria && !this.isServico(produto.categoria);
+      produto.linhaPropria = produto.producaoPropria ? String(produto.linhaPropria || "").trim().slice(0, 60) || "Produção própria" : null;
+    }
+    if ("custoProducao" in produto || "producaoPropria" in produto) {
+      const custo = Number(produto.custoProducao);
+      produto.custoProducao = produto.producaoPropria && Number.isFinite(custo) && custo >= 0 ? Math.round(custo * 100) / 100 : null;
+    }
     const saved = await this.uow.produtoRepository.save(produto);
 
     // Sempre garantimos registro de estoque para produto (serviço também pode ter 0)

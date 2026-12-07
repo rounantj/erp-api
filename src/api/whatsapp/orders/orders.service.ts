@@ -108,7 +108,7 @@ export class WhatsappOrdersService {
     const services = await this.catalog.listServices(companyId);
     if (!services.length) return;
     const completion = await openai().chat.completions.create({
-      model: whatsappConfig.openaiModel,
+      model: whatsappConfig.openaiLightModel,
       response_format: { type: "json_object" },
       messages: [
         {

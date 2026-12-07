@@ -45,6 +45,22 @@ export class Produto {
   @Column({ nullable: true, default: "und" })
   unidade?: string;
 
+  @Column({ name: "producao_propria", default: false })
+  producaoPropria?: boolean;
+
+  @Column({ name: "linha_propria", type: "varchar", length: 60, nullable: true })
+  linhaPropria?: string | null;
+
+  @Column({
+    name: "custo_producao",
+    type: "numeric",
+    precision: 12,
+    scale: 2,
+    nullable: true,
+    transformer: { to: (v?: number | null) => v, from: (v?: string | null) => (v === null || v === undefined ? null : Number(v)) },
+  })
+  custoProducao?: number | null;
+
   @Column({ name: "image_url", type: "text", nullable: true })
   imageUrl?: string;
 

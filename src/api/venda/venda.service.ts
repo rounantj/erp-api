@@ -118,6 +118,7 @@ export class VendasService {
 
       venda.caixa = caixa;
       venda.updatedAt = new Date();
+      venda.produtos = await this.snapshotProducaoPropria(venda.produtos, venda.companyId);
 
       await this.applyStockMovement(venda.produtos, venda.companyId, "debit");
       const savedVenda = await this.uow.vendaRepository.save(venda);
@@ -647,9 +648,54 @@ export class VendasService {
       where.companyId = companyId;
     }
 
-    return await this.uow.vendaRepository.find({
+    const vendas = await this.uow.vendaRepository.find({
       where,
     });
+    return this.attachProducaoPropria(vendas, companyId);
+  }
+
+  private async ownProducts(ids: number[], companyId?: number) {
+    if (!ids.length) return new Map<number, { linha: string; custo: number | null }>();
+    const proprios = await this.uow.produtoRepository.find({
+      select: { id: true, linhaPropria: true, custoProducao: true },
+      where: { id: In(ids), producaoPropria: true, ...(companyId ? { companyId } : {}) },
+      withDeleted: true,
+    });
+    return new Map(proprios.map((p) => [p.id, { linha: p.linhaPropria || "Produção própria", custo: p.custoProducao ?? null }]));
+  }
+
+  // Grava o custo de produção da época na venda: o que é repassado à fábrica não muda se o custo for alterado depois.
+  private async snapshotProducaoPropria(produtos: any[], companyId: number) {
+    if (!Array.isArray(produtos)) return produtos;
+    const proprios = await this.ownProducts(produtos.map((i) => Number(i?.id)).filter(Boolean), companyId);
+    return produtos.map((item) => {
+      const { producaoPropria, linhaPropria, custoProducao, ...rest } = item || {};
+      const own = proprios.get(Number(item?.id));
+      return own ? { ...rest, producaoPropria: true, linhaPropria: own.linha, custoProducao: own.custo } : rest;
+    });
+  }
+
+  // A classificação usa o cadastro atual (marcar um produto também classifica as vendas antigas dele);
+  // o custo usa o gravado na venda e, nas vendas anteriores ao custo existir, o custo atual.
+  private async attachProducaoPropria(vendas: Venda[], companyId?: number) {
+    const ids = new Set<number>();
+    for (const venda of vendas) {
+      for (const item of Array.isArray(venda.produtos) ? venda.produtos : []) {
+        const id = Number(item?.id);
+        if (id) ids.add(id);
+      }
+    }
+    const proprios = await this.ownProducts([...ids], companyId);
+    for (const venda of vendas) {
+      if (!Array.isArray(venda.produtos)) continue;
+      venda.produtos = venda.produtos.map((item: any) => {
+        const own = proprios.get(Number(item?.id));
+        if (!own) return item?.producaoPropria ? { ...item, producaoPropria: false } : item;
+        const custo = item.custoProducao ?? own.custo;
+        return { ...item, producaoPropria: true, linhaPropria: own.linha, custoProducao: custo === null || custo === undefined ? null : Number(custo) };
+      });
+    }
+    return vendas;
   }
 
   async getOne(vendaId: number) {

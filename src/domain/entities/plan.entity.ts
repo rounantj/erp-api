@@ -47,6 +47,9 @@ export class Plan {
   @Column({ name: "contact_phone", nullable: true })
   contactPhone: string; // Para plano empresarial
 
+  @Column({ name: "ai_conversations_month", default: 0 })
+  aiConversationsMonth: number; // -1 ilimitado
+
   @Column({ name: "sort_order", default: 0 })
   sortOrder: number; // Ordem de exibição
 

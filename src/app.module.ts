@@ -17,6 +17,7 @@ import { ClienteModule } from "./api/cliente/cliente.module";
 import { SubscriptionModule } from "./api/subscription/subscription.module";
 import { WhatsappModule } from "./api/whatsapp/whatsapp.module";
 import { FiscalModule } from "./api/fiscal/fiscal.module";
+import { ProducaoPropriaModule } from "./api/producao-propria/producao-propria.module";
 
 @Module({
   imports: [
@@ -36,6 +37,7 @@ import { FiscalModule } from "./api/fiscal/fiscal.module";
     SubscriptionModule,
     WhatsappModule,
     FiscalModule,
+    ProducaoPropriaModule,
   ],
   controllers: [],
   providers: [UnitOfWorkService],
