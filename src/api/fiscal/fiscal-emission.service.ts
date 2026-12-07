@@ -58,13 +58,17 @@ export class FiscalEmissionService {
     const active = (modelos: Modelo[]) => existing.filter((d) => modelos.includes(d.modelo) && ACTIVE.includes(d.status));
 
     const incluir = options.incluir?.length ? options.incluir : ["produtos", "servicos"];
-    const produtos = lines.filter((l) => !l.servico).map((l) => l.item);
-    const servicos = lines.filter((l) => l.servico).map((l) => l.item);
+    // Sem NFS-e pronta, os serviços seguem como itens da NFC-e/NF-e.
+    const servicoComoProduto = !ready.nfse && !active(["nfse"]).length;
+    const produtos = lines
+      .filter((l) => !l.servico || (servicoComoProduto && incluir.includes("servicos")))
+      .map((l) => l.item);
+    const servicos = servicoComoProduto ? [] : lines.filter((l) => l.servico).map((l) => l.item);
     const avisos: string[] = [];
     const destDoc = digits(options.destinatario?.documento);
     if (destDoc && ![11, 14].includes(destDoc.length)) throw new BadRequestException("CPF/CNPJ do cliente inválido");
 
-    if (incluir.includes("produtos") && produtos.length) {
+    if ((incluir.includes("produtos") || servicoComoProduto) && produtos.length) {
       const modelo: Modelo = destDoc.length === 14 ? "nfe" : "nfce";
       if (active(["nfce", "nfe"]).length) {
         avisos.push("Os produtos desta venda já têm nota emitida.");
@@ -77,8 +81,10 @@ export class FiscalEmissionService {
       } else {
         const missingNcm = produtos.filter((p) => digits(p.ncm).length !== 8);
         if (missingNcm.length) {
+          const servicoSemNcm = servicoComoProduto && lines.some((l) => l.servico && missingNcm.includes(l.item));
           throw new BadRequestException(
-            `Produtos sem NCM válido: ${missingNcm.map((p) => p.descricao).slice(0, 5).join(", ")}. Corrija o cadastro ou defina um NCM padrão na configuração fiscal.`
+            `Itens sem NCM válido: ${missingNcm.map((p) => p.descricao).slice(0, 5).join(", ")}. Corrija o cadastro ou defina um NCM padrão na configuração fiscal.` +
+              (servicoSemNcm ? " Enquanto a NFS-e não estiver configurada, os serviços saem na nota de produtos e também precisam de NCM." : "")
           );
         }
         const destinatario = modelo === "nfe" ? await this.completeCompanyRecipient(options.destinatario!) : options.destinatario;
@@ -96,8 +102,6 @@ export class FiscalEmissionService {
     if (incluir.includes("servicos") && servicos.length) {
       if (active(["nfse"]).length) {
         avisos.push("Os serviços desta venda já têm NFS-e emitida.");
-      } else if (!ready.nfse) {
-        avisos.push("NFS-e não está habilitada ou falta o código de tributação do serviço.");
       } else {
         await this.emitNfseForSale(companyId, userId, row, { vendaId, itens: servicos, tomador: destDoc ? options.destinatario : null });
       }
