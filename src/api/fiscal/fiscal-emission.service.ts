@@ -24,6 +24,8 @@ export interface EmitOptions {
   destinatario?: Destinatario | null;
   troco?: number;
   incluir?: ("produtos" | "servicos")[];
+  /** Para CNPJ: "nfce" (padrão) ou "nfe". CPF ou sem documento sempre sai em NFC-e. */
+  modelo?: "nfce" | "nfe";
 }
 
 interface SaleLine {
@@ -69,13 +71,13 @@ export class FiscalEmissionService {
     if (destDoc && ![11, 14].includes(destDoc.length)) throw new BadRequestException("CPF/CNPJ do cliente inválido");
 
     if ((incluir.includes("produtos") || servicoComoProduto) && produtos.length) {
-      const modelo: Modelo = destDoc.length === 14 ? "nfe" : "nfce";
+      const modelo: Modelo = destDoc.length === 14 && options.modelo === "nfe" ? "nfe" : "nfce";
       if (active(["nfce", "nfe"]).length) {
         avisos.push("Os produtos desta venda já têm nota emitida.");
       } else if (!ready[modelo]) {
         avisos.push(
           modelo === "nfe"
-            ? "Venda para CNPJ exige NF-e, que não está habilitada ou configurada."
+            ? "NF-e não está habilitada ou configurada. Emita em NFC-e ou ligue a NF-e na configuração fiscal."
             : "NFC-e não está habilitada ou a configuração fiscal está incompleta."
         );
       } else {
@@ -87,7 +89,13 @@ export class FiscalEmissionService {
               (servicoSemNcm ? " Enquanto a NFS-e não estiver configurada, os serviços saem na nota de produtos e também precisam de NCM." : "")
           );
         }
-        const destinatario = modelo === "nfe" ? await this.completeCompanyRecipient(options.destinatario!) : options.destinatario;
+        // NFC-e é sempre para consumidor final: só documento e nome, sem IE.
+        const destinatario =
+          modelo === "nfe"
+            ? await this.completeCompanyRecipient(options.destinatario!)
+            : destDoc
+            ? { documento: destDoc, nome: options.destinatario?.nome || null }
+            : null;
         await this.emitNfeFamily(companyId, userId, row, {
           vendaId,
           modelo,

@@ -89,7 +89,7 @@ export function buildNfe(input: NfeInput, cert: LoadedCertificate): BuiltNfe {
   const destDoc = digits(dest?.documento);
   const destUf = dest?.endereco?.uf?.toUpperCase();
   const interestadual = !!destUf && destUf !== emit.uf.toUpperCase();
-  const consumidorFinal = !dest?.inscricaoEstadual;
+  const consumidorFinal = isNfce || !dest?.inscricaoEstadual;
 
   const cNF = input.cNF || randomCNF(input.numero);
   const chave = buildChave(input, cNF);
@@ -166,7 +166,7 @@ export function buildNfe(input: NfeInput, cert: LoadedCertificate): BuiltNfe {
           text("fone", digits(dest?.telefone).slice(0, 14) || "")
         )
       : "";
-    const ie = digits(dest?.inscricaoEstadual);
+    const ie = isNfce ? "" : digits(dest?.inscricaoEstadual);
     destXml = group(
       "dest",
       destDoc.length === 14 ? text("CNPJ", destDoc) : text("CPF", destDoc),
