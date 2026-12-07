@@ -18,18 +18,20 @@ const num = (field: string) =>
  * na venda (ou o do cadastro, nas vendas anteriores ao custo existir).
  */
 const CUSTO_POR_LINHA = `
+  SELECT linha, SUM(custo) AS custo, SUM(custo) FILTER (WHERE antes) AS custo_antes
+    FROM (
   SELECT COALESCE(NULLIF(p.linha_propria, ''), 'Produção própria') AS linha,
-         SUM(
-           COALESCE(${num("qtd")}, ${num("quantidade")}, 1)
-           * COALESCE(${num("custoProducao")}, p.custo_producao, 0)
-         ) AS custo
+         COALESCE(${num("qtd")}, ${num("quantidade")}, 1)
+           * COALESCE(${num("custoProducao")}, p.custo_producao, 0) AS custo,
+         ($2::date IS NOT NULL AND (v.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'America/Sao_Paulo')::date < $2::date) AS antes
     FROM venda v
    CROSS JOIN LATERAL jsonb_array_elements(
      CASE WHEN jsonb_typeof(v.produtos::jsonb) = 'array' THEN v.produtos::jsonb ELSE '[]'::jsonb END
    ) AS item
     JOIN produto p ON p.id = (item->>'id')::int AND p."companyId" = v."companyId" AND p.producao_propria
    WHERE v."companyId" = $1 AND v.deleted_at IS NULL AND (item->>'id') ~ '^[0-9]+$'
-   GROUP BY 1`;
+    ) itens
+   GROUP BY linha`;
 
 /** Repasses à produção: o lojista registra o que pagou a quem produz e vê quanto ainda falta. */
 @Injectable()
@@ -42,7 +44,7 @@ export class RepasseService {
 
   async resumo(companyId: number, from?: string, to?: string) {
     const [custos, repassados, lista] = await Promise.all([
-      this.pool.query(CUSTO_POR_LINHA, [companyId]),
+      this.pool.query(CUSTO_POR_LINHA, [companyId, from || null]),
       this.pool.query(
         `SELECT linha, SUM(valor) AS valor FROM producao_repasse
           WHERE company_id = $1 AND cancelado_em IS NULL GROUP BY linha`,
@@ -64,12 +66,15 @@ export class RepasseService {
       ),
     ]);
 
-    const linhas = new Map<string, { linha: string; custoTotal: number; repassado: number }>();
+    const linhas = new Map<string, { linha: string; custoTotal: number; custoAntes: number; repassado: number }>();
     const get = (linha: string) => {
-      if (!linhas.has(linha)) linhas.set(linha, { linha, custoTotal: 0, repassado: 0 });
+      if (!linhas.has(linha)) linhas.set(linha, { linha, custoTotal: 0, custoAntes: 0, repassado: 0 });
       return linhas.get(linha)!;
     };
-    custos.rows.forEach((r) => (get(r.linha).custoTotal = Number(r.custo) || 0));
+    custos.rows.forEach((r) => {
+      get(r.linha).custoTotal = Number(r.custo) || 0;
+      get(r.linha).custoAntes = Number(r.custo_antes) || 0;
+    });
     repassados.rows.forEach((r) => (get(r.linha).repassado = Number(r.valor) || 0));
 
     const saldos = [...linhas.values()]
@@ -78,6 +83,8 @@ export class RepasseService {
         custoTotal: round2(l.custoTotal),
         repassado: round2(l.repassado),
         falta: round2(l.custoTotal - l.repassado),
+        // Os repasses quitam primeiro as vendas mais antigas.
+        abertoAntes: round2(Math.max(0, l.custoAntes - l.repassado)),
       }))
       .sort((a, b) => b.falta - a.falta || a.linha.localeCompare(b.linha));
 
@@ -112,7 +119,7 @@ export class RepasseService {
       await client.query("BEGIN");
       await client.query("SELECT pg_advisory_xact_lock(hashtext('producao_repasse'), $1)", [companyId]);
       const [custos, repassados] = await Promise.all([
-        client.query(CUSTO_POR_LINHA, [companyId]),
+        client.query(CUSTO_POR_LINHA, [companyId, null]),
         client.query(
           `SELECT linha, SUM(valor) AS valor FROM producao_repasse
             WHERE company_id = $1 AND cancelado_em IS NULL GROUP BY linha`,
